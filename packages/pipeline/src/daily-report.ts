@@ -91,3 +91,37 @@ export async function loadDailyReportTop(client: SupabaseClient, topN: number, s
   }));
   return { totalPublic, scoreDate, topServices };
 }
+
+/** timeZone 기준 오늘 날짜(YYYY-MM-DD). 리포트·메일이 같은 날짜를 쓰도록 한곳에 둔다. */
+export function reportDateFor(now: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
+/**
+ * 오늘자 일간 리포트를 만들어 공개한다(같은 날짜면 덮어쓴다).
+ * report:daily CLI 와, 메일 발송(report:send --if-due)이 오늘 리포트가 아직 없을 때 함께 쓴다.
+ */
+export async function publishDailyReport(client: SupabaseClient, options: { now: Date; timeZone: string; topN?: number }) {
+  const { now, timeZone } = options;
+  const { totalPublic, scoreDate, topServices } = await loadDailyReportTop(client, options.topN ?? 10);
+  const reportDate = reportDateFor(now, timeZone);
+  const title = `${reportDate} 오늘의 AI 트렌드 리포트`;
+  const summary = totalPublic > 0
+    ? `공개된 AI 서비스 ${totalPublic}개 중 트렌드 점수 상위 ${topServices.length}개를 정리했습니다.`
+    : "아직 공개된 AI 서비스가 없습니다.";
+  const contentJson = { generatedAt: now.toISOString(), timezone: timeZone, totalPublic, topServices };
+
+  const { error } = await client.from("reports").upsert({
+    report_type: "daily",
+    report_date: reportDate,
+    title,
+    summary,
+    content_json: contentJson,
+    status: "published",
+    generated_at: now.toISOString(),
+    published_at: now.toISOString(),
+  }, { onConflict: "report_type,report_date" });
+  if (error) throw new Error(`리포트 저장 실패: ${error.message}`);
+
+  return { reportDate, scoreDate, totalPublic, topCount: topServices.length, title, summary, contentJson };
+}

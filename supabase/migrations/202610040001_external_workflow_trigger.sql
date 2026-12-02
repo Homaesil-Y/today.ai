@@ -1,3 +1,7 @@
+-- ※ 적용하지 않은 초안이다(2026-12-02). 메일만 정시에 부르는 202612020001_daily_email_trigger.sql 을 쓴다.
+--   이 파일을 그대로 실행하면 수집·분석·뉴스까지 3시간마다 직접 호출돼 실행 횟수와 Supabase 전송량이 늘고,
+--   dispatch_github_workflow 함수가 허용 목록·service_role 차단이 없는 옛 정의로 바뀐다. 쓰려면 먼저 그 둘을 맞출 것.
+--
 -- GitHub Actions 워크플로를 Supabase pg_cron 으로 깨운다.
 --
 -- 왜: GitHub 의 예약 실행(schedule)은 보장이 아니라 최선 노력이고, 이 저장소에서는 절반 가까이 버려진다.

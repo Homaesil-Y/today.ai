@@ -2,6 +2,8 @@ import { createHmac } from "node:crypto";
 import { loadWorkspaceEnvironment, meteredClientOptions, withRetry } from "@ai-trend-radar/collectors";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { publishDailyReport, reportDateFor } from "../daily-report";
+import { DIGEST_DEDUPE_STATUSES, isDigestDue, isReservationWinner, parseDigestSendHour } from "../digest-due";
 import { chunkForFilter } from "../query-chunks";
 
 const env = loadWorkspaceEnvironment();
@@ -26,7 +28,18 @@ const provider: "gmail" | "resend" | null =
 const client = createClient(url, secretKey, { auth: { persistSession: false, autoRefreshToken: false }, ...meteredClientOptions("notify") });
 
 const now = new Date();
-const reportDate = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+const reportDate = reportDateFor(now, timeZone);
+
+/**
+ * --if-due: 수집·분석·뉴스 워크플로 끝에서 부르는 방식. 발송 시각(기본 오전 8시)이 지났고 아직 받지 못한
+ * 구독자가 있을 때만 보낸다. 오늘 리포트가 없으면 만들어서 보낸다.
+ *
+ * 메일을 daily-email 워크플로의 하루 한 번 예약에만 맡겼더니 GitHub 예약 지연이 그대로 메일 지연이 됐다
+ * (2026-12-01 에는 12.6시간 늦게 도착). 배경과 측정값은 digest-due.ts.
+ */
+const ifDue = process.argv.includes("--if-due");
+// 어떤 실행이 보냈는지 로그로 구분한다(schedule = GitHub 예약, workflow_dispatch = 직접 호출).
+const trigger = `${process.env.GITHUB_WORKFLOW ?? "local"} (${process.env.GITHUB_EVENT_NAME ?? "manual"})`;
 
 // 발송 자격증명이 없으면 실패가 아니라 blocked로 안전하게 종료한다.
 if (!emailFrom || !provider) {
@@ -34,6 +47,12 @@ if (!emailFrom || !provider) {
   process.exit(0);
 }
 const senderFrom = emailFrom;
+
+const sendHour = parseDigestSendHour(env.DIGEST_SEND_HOUR);
+if (ifDue && !isDigestDue(now, timeZone, sendHour)) {
+  process.stdout.write(`${JSON.stringify({ status: "skipped", reason: `발송 시각 전입니다(${timeZone} ${sendHour}시부터 발송).`, reportDate, sent: 0 }, null, 2)}\n`);
+  process.exit(0);
+}
 
 // apps/web의 unsubscribe-token.ts와 동일한 서명 방식(HMAC-SHA256, SUPABASE_SECRET_KEY 재사용).
 function signUnsubscribeToken(userId: string): string {
@@ -51,22 +70,7 @@ const contentSchema = z.object({
   })).default([]),
 });
 
-const { data: report, error: reportError } = await client
-  .from("reports")
-  .select("title, summary, report_date, content_json")
-  .eq("report_type", "daily")
-  .eq("report_date", reportDate)
-  .eq("status", "published")
-  .maybeSingle();
-if (reportError) throw new Error(`리포트 조회 실패: ${reportError.message}`);
-if (!report) {
-  process.stdout.write(`${JSON.stringify({ status: "skipped", reason: "오늘 발행된 리포트 없음", reportDate, sent: 0 }, null, 2)}\n`);
-  process.exit(0);
-}
-
-const activeReport = report;
-const content = contentSchema.catch({ topServices: [] }).parse(activeReport.content_json);
-
+// 구독자와 오늘 발송 여부를 리포트보다 먼저 본다 — 이미 다 보냈으면 리포트 읽기와 발송 토큰 발급을 하지 않는다.
 const { data: prefRows, error: prefError } = await client
   .from("user_preferences")
   .select("user_id")
@@ -89,13 +93,44 @@ for (const chunk of chunkForFilter(subscriberIds)) {
 
 // 오늘 이미 발송한 사용자는 건너뛴다(중복 방지).
 const startOfDay = new Date(`${reportDate}T00:00:00+09:00`).toISOString();
-const { data: alreadySent } = await client
+const { data: alreadySent, error: alreadySentError } = await client
   .from("notifications")
   .select("user_id")
   .eq("type", "daily_report")
-  .eq("status", "sent")
+  .in("status", [...DIGEST_DEDUPE_STATUSES])
   .gte("sent_at", startOfDay);
+// 발송 여부를 확인하지 못하면 보내지 않는다. 예전엔 이 오류를 무시해, 조회가 실패하면 전원에게 다시 보냈다
+// (하루 한 번 실행일 땐 드러나지 않았지만, 실행마다 시도하는 지금은 중복 메일이 된다).
+if (alreadySentError) throw new Error(`발송 기록 조회 실패: ${alreadySentError.message}`);
 const sentUserIds = new Set((alreadySent ?? []).map((row) => row.user_id));
+
+const pendingCount = subscribers.filter((subscriber) => !sentUserIds.has(subscriber.userId)).length;
+if (ifDue && pendingCount === 0) {
+  process.stdout.write(`${JSON.stringify({ status: "skipped", reason: subscribers.length > 0 ? "오늘 메일은 이미 발송했습니다." : "구독자가 없습니다.", reportDate, subscribers: subscribers.length, sent: 0 }, null, 2)}\n`);
+  process.exit(0);
+}
+
+const { data: report, error: reportError } = await client
+  .from("reports")
+  .select("title, summary, report_date, content_json")
+  .eq("report_type", "daily")
+  .eq("report_date", reportDate)
+  .eq("status", "published")
+  .maybeSingle();
+if (reportError) throw new Error(`리포트 조회 실패: ${reportError.message}`);
+
+let activeReport: { title: string; summary: string | null; content_json: unknown };
+if (report) {
+  activeReport = { title: String(report.title), summary: report.summary === null ? null : String(report.summary), content_json: report.content_json };
+} else if (ifDue) {
+  // 오늘 리포트를 만드는 파이프라인 실행이 아직 없었던 날(예약이 오래 밀린 날)에도 메일은 나가야 한다.
+  const published = await publishDailyReport(client, { now, timeZone });
+  activeReport = { title: published.title, summary: published.summary, content_json: published.contentJson };
+} else {
+  process.stdout.write(`${JSON.stringify({ status: "skipped", reason: "오늘 발행된 리포트 없음", reportDate, sent: 0 }, null, 2)}\n`);
+  process.exit(0);
+}
+const content = contentSchema.catch({ topServices: [] }).parse(activeReport.content_json);
 
 const idResponseSchema = z.object({ id: z.string() });
 
@@ -204,22 +239,57 @@ let skipped = 0;
 const errors: string[] = [];
 for (const subscriber of subscribers) {
   if (sentUserIds.has(subscriber.userId)) { skipped += 1; continue; }
+
+  // 1) 먼저 기록한다(sending). 기록이 안 되면 보내지 않는다 — 기록 없이 보내면 다음 실행이 또 보낸다
+  //    (규칙과 배경은 digest-due.ts 의 isReservationWinner).
+  const reservation = await client.from("notifications").insert({
+    user_id: subscriber.userId,
+    type: "daily_report",
+    title: activeReport.title,
+    body: activeReport.summary ?? "",
+    channel: "email",
+    status: "sending",
+    sent_at: new Date().toISOString(),
+  }).select("id").single();
+  const reservationId = typeof reservation.data?.id === "string" ? reservation.data.id : null;
+  if (reservation.error || !reservationId) {
+    errors.push(`${subscriber.userId}: 발송 기록 실패 — 보내지 않음 (${reservation.error?.message ?? "id 없음"})`);
+    continue;
+  }
+
+  // 2) 같은 순간 다른 실행이 같은 구독자를 잡았으면 먼저 기록한 쪽만 보낸다.
+  const rivals = await client
+    .from("notifications")
+    .select("id, created_at")
+    .eq("user_id", subscriber.userId)
+    .eq("type", "daily_report")
+    .in("status", [...DIGEST_DEDUPE_STATUSES])
+    .gte("sent_at", startOfDay);
+  if (rivals.error) {
+    // 경합 여부를 확인하지 못하면 보내지 않고 기록을 지운다(다음 실행이 다시 시도).
+    await client.from("notifications").delete().eq("id", reservationId);
+    errors.push(`${subscriber.userId}: 발송 기록 확인 실패 — 보내지 않음 (${rivals.error.message})`);
+    continue;
+  }
+  const rivalRows = z.array(z.object({ id: z.string(), created_at: z.string() })).catch([]).parse(rivals.data ?? []);
+  if (!isReservationWinner(rivalRows, reservationId)) {
+    await client.from("notifications").delete().eq("id", reservationId);
+    skipped += 1;
+    continue;
+  }
+
+  // 3) 보낸다. 실패하면 기록을 지워 다음 실행이 다시 시도하게 한다.
   try {
     await sendEmail(subscriber.email, activeReport.title, buildHtml(subscriber.userId));
-    await client.from("notifications").insert({
-      user_id: subscriber.userId,
-      type: "daily_report",
-      title: activeReport.title,
-      body: activeReport.summary ?? "",
-      channel: "email",
-      status: "sent",
-      sent_at: new Date().toISOString(),
-    });
-    sent += 1;
   } catch (error) {
+    await client.from("notifications").delete().eq("id", reservationId);
     errors.push(`${subscriber.userId}: ${error instanceof Error ? error.message : "unknown"}`);
+    continue;
   }
+  // sent 로 바꾸지 못해도 sending 인 채로 중복 방지에는 잡힌다.
+  await client.from("notifications").update({ status: "sent", sent_at: new Date().toISOString() }).eq("id", reservationId);
+  sent += 1;
 }
 
-process.stdout.write(`${JSON.stringify({ status: "sent", provider, reportDate, subscribers: subscribers.length, sent, skipped, errors }, null, 2)}\n`);
+process.stdout.write(`${JSON.stringify({ status: "sent", provider, reportDate, trigger, sentAt: new Date().toISOString(), subscribers: subscribers.length, sent, skipped, errors }, null, 2)}\n`);
 if (errors.length && sent === 0) process.exitCode = 1;
