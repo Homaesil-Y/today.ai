@@ -9,9 +9,10 @@ import {
   mergeSlices,
   NEXT_DATA_CACHE_ITEM_LIMIT,
   scoreWindowStart,
+  sliceIndexFor,
   sliceTrends,
-  TREND_CACHE_SLICE_SIZE,
   toCompactTrend,
+  TREND_CACHE_SLICE_COUNT,
 } from "./trend-cache";
 
 /**
@@ -100,36 +101,68 @@ describe("압축형 캐시 항목", () => {
   });
 });
 
-describe("조각 캐시", () => {
-  const build = (count: number, builtAt = "2026-10-07T00:00:00.000Z") => ({
-    builtAt,
-    trends: Array.from({ length: count }, (_, i) => toCompactTrend(realisticTrend(i))),
+describe("조각 캐시(id 해시)", () => {
+  // 실제 id 처럼 고르게 퍼지는 값. realisticTrend 의 id 는 끝자리만 달라 분포 검사에 쓰기엔 단조롭다.
+  const uuidLike = (index: number) => {
+    const hex = (Math.imul(index + 1, 2654435761) >>> 0).toString(16).padStart(8, "0");
+    return `${hex}-${hex.slice(0, 4)}-4${hex.slice(1, 4)}-8${hex.slice(2, 5)}-${hex}${hex.slice(0, 4)}`;
+  };
+  const build = (count: number, scoreShift = 0) => Array.from({ length: count }, (_, i) => {
+    const trend = realisticTrend(i);
+    return toCompactTrend({ ...trend, id: uuidLike(i), name: `서비스 ${String(i).padStart(5, "0")}`, trendScore: 90 - (i % 700) / 10 + scoreShift, ranked: i % 3 !== 0, rank: 0 });
+  });
+  const allSlices = (trends: ReturnType<typeof build>) =>
+    Array.from({ length: TREND_CACHE_SLICE_COUNT }, (_, index) => sliceTrends(trends, index));
+
+  it("같은 id 는 언제나 같은 조각에 들어가고, 모든 항목이 정확히 한 조각에 있다", () => {
+    const trends = build(2_400);
+    const slices = allSlices(trends);
+    expect(slices.reduce((sum, slice) => sum + slice.items.length, 0)).toBe(2_400);
+    for (const trend of trends.slice(0, 50)) {
+      const index = sliceIndexFor(trend.id);
+      expect(sliceIndexFor(trend.id)).toBe(index);
+      expect(slices[index]?.items.some((item) => item.id === trend.id)).toBe(true);
+    }
   });
 
-  it("조각 하나는 항목이 지금의 3배로 커져도 Next 캐시 상한 안이다", () => {
-    const slice = sliceTrends(build(TREND_CACHE_SLICE_SIZE), 0);
-    expect(slice.items).toHaveLength(TREND_CACHE_SLICE_SIZE);
-    expect(cachePayloadUsage(slice).size * 3).toBeLessThan(NEXT_DATA_CACHE_ITEM_LIMIT);
+  it("조각 크기가 고르게 나뉜다(가장 큰 조각이 평균의 1.3배 이내)", () => {
+    const slices = allSlices(build(2_400));
+    const largest = Math.max(...slices.map((slice) => slice.items.length));
+    expect(largest).toBeLessThanOrEqual((2_400 / TREND_CACHE_SLICE_COUNT) * 1.3);
   });
 
-  it("조각을 이어 붙이면 원래 순서 그대로다", () => {
-    const whole = build(1_234);
-    const slices = Array.from({ length: sliceTrends(whole, 0).sliceCount }, (_, i) => sliceTrends(whole, i));
-    expect(slices).toHaveLength(Math.ceil(1_234 / TREND_CACHE_SLICE_SIZE));
-    expect(mergeSlices(slices)).toEqual(whole.trends);
+  it("공개 엔티티가 지금의 2.5배(6,000건)여도 조각 하나가 Next 캐시 상한의 75% 안이다", () => {
+    const slices = allSlices(build(6_000));
+    for (const slice of slices) expect(cachePayloadUsage(slice).ratio).toBeLessThan(0.75);
+    expect(NEXT_DATA_CACHE_ITEM_LIMIT).toBe(2 * 1024 * 1024);
   });
 
-  it("빈 목록도 조각 1개로 다룬다", () => {
-    const slice = sliceTrends(build(0), 0);
-    expect(slice.sliceCount).toBe(1);
-    expect(mergeSlices([slice])).toEqual([]);
+  it("합치면 점수 순으로 정렬되고 순위 번호가 1부터 빠짐없이 붙는다", () => {
+    const merged = mergeSlices(allSlices(build(1_234)));
+    expect(merged).toHaveLength(1_234);
+    for (let i = 1; i < merged.length; i += 1) expect(merged[i - 1]!.trendScore).toBeGreaterThanOrEqual(merged[i]!.trendScore);
+    const ranks = merged.filter((trend) => trend.ranked).map((trend) => trend.rank);
+    expect(ranks).toEqual(Array.from({ length: ranks.length }, (_, i) => i + 1));
+    expect(merged.filter((trend) => !trend.ranked).every((trend) => trend.rank === 0)).toBe(true);
   });
 
-  it("다른 빌드의 조각이 섞이거나 빠지면 이어 붙이지 않는다", () => {
-    const a = build(1_200, "2026-10-07T00:00:00.000Z");
-    const b = build(1_200, "2026-10-07T00:10:00.000Z");
-    expect(mergeSlices([sliceTrends(a, 0), sliceTrends(b, 1), sliceTrends(a, 2)])).toBeNull();
-    expect(mergeSlices([sliceTrends(a, 0), sliceTrends(a, 1)])).toBeNull();
-    expect(mergeSlices([])).toBeNull();
+  // 2026-12-02 회귀: 예전엔 조각들의 빌드가 다르면 인스턴스마다 전체를 다시 읽었고(하루 53~112회, 71~155MB),
+  // 캐시 구간이 바뀔 때 요청이 겹치면 거의 항상 빌드가 섞였다. 이제는 섞여도 그대로 합쳐져야 한다.
+  it("서로 다른 빌드의 조각이 섞여도 항목이 겹치거나 빠지지 않는다", () => {
+    const a = allSlices(build(2_000));
+    const b = allSlices(build(2_000, 0.3)); // 몇 초 뒤 다시 만든 빌드(점수가 조금 다르다)
+    const mixed = a.map((slice, index) => (index % 2 === 0 ? slice : b[index]!));
+
+    const merged = mergeSlices(mixed);
+
+    expect(merged).toHaveLength(2_000);
+    expect(new Set(merged.map((trend) => trend.id)).size).toBe(2_000);
+    const ranks = merged.filter((trend) => trend.ranked).map((trend) => trend.rank);
+    expect(ranks).toEqual(Array.from({ length: ranks.length }, (_, i) => i + 1));
+  });
+
+  it("빈 목록·빈 조각도 그대로 다룬다", () => {
+    expect(mergeSlices(allSlices(build(0)))).toEqual([]);
+    expect(mergeSlices([])).toEqual([]);
   });
 });

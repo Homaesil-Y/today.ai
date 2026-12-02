@@ -1,6 +1,7 @@
 import type { TrendEntity } from "@ai-trend-radar/types";
 import { logoTextFrom } from "./display-name";
 import { sourceSignalLabel } from "./entity-sources";
+import { compareByScore } from "./trend-query";
 
 /**
  * 공개 목록 캐시의 크기와 Supabase 읽기량을 묶어 두는 규칙.
@@ -19,7 +20,7 @@ import { sourceSignalLabel } from "./entity-sources";
  *    8/26 실측 항목당 약 1,228자(스파크라인 12점 기준) × 10/06 공개 1,619건 ≈ 2.0MB 로 한도의 95%였다.
  *    공개 엔티티는 하루 20~30건씩 늘어 며칠 안에 넘을 상태였다. 그래서
  *    - 캐시에는 중복·상수 필드를 뺀 압축형(CompactTrend, 항목당 약 830자)만 넣고 expandTrend 로 복원한다.
- *    - 목록을 TREND_CACHE_SLICE_SIZE 건씩 조각으로 나눠 따로 캐시한다. 목록이 아무리 길어져도
+ *    - 목록을 TREND_CACHE_SLICE_COUNT 개 조각으로 나눠 따로 캐시한다(id 해시 기준). 목록이 길어져도
  *      조각 하나는 상한에 닿지 않는다(압축만으로는 약 5주 뒤 다시 2MB 에 닿는다).
  */
 
@@ -88,32 +89,49 @@ export function expandTrend(compact: CompactTrend): TrendEntity {
 }
 
 /**
- * 캐시 조각 하나에 넣는 항목 수. 압축형 항목은 8/26 실측 기준 약 830자(스파크라인 12점)라
- * 500건이면 약 0.42MB — 항목이 지금의 4배로 커져도 상한 안이다. 조각 수는 목록 길이에 따라 늘어난다.
+ * 캐시 조각 수(고정). 항목을 id 해시로 조각에 나눈다 — 어느 항목이 어느 조각에 들어가는지가 빌드와 무관하게
+ * 정해진다. 공개 2,400건이면 조각당 약 300건(약 0.25MB)이고, 2만 건까지 조각 하나가 상한(2MB) 안이다.
+ *
+ * 왜 순위 순서로 자르지 않나(2026-12-02 수정): 처음엔 순위 순으로 500건씩 자르고 조각마다 빌드 시각(builtAt)을
+ * 넣어, 조각들의 빌드가 다르면 "이 인스턴스가 직접 다시 빌드"하게 했다. 캐시 구간이 바뀌는 순간 요청 두 개가
+ * 겹치면(빌드에 수 초가 걸려 흔하다) 인스턴스 A·B 가 각자 빌드해 0번 조각은 B 것, 나머지는 A 것이 저장된다.
+ * 그 구간 내내 조각이 안 맞으니 모든 인스턴스가 한 번씩 전체를 다시 읽었다 — 계량 실측(2026-11-28~12-01)
+ * 하루 53~112회 빌드, 71~155MB. 캐시가 제대로였다면 8~24회다. 자동 브레이크(경고 단계)가 이 때문에 켜졌다.
+ *
+ * 해시로 나누면 빌드가 섞여도 항목이 겹치거나 빠지지 않는다(같은 id 는 항상 같은 조각). 그래서 빌드 일치를
+ * 확인할 필요가 없고, 다시 읽는 경로 자체를 없앴다. 순위 번호는 합친 뒤 다시 매긴다.
  */
-export const TREND_CACHE_SLICE_SIZE = 500;
+export const TREND_CACHE_SLICE_COUNT = 8;
 
-export type PublishedTrendsBuild = { builtAt: string; trends: CompactTrend[] };
-export type PublishedTrendsSlice = { builtAt: string; sliceCount: number; total: number; items: CompactTrend[] };
+export type PublishedTrendsSlice = { items: CompactTrend[] };
 
-export function sliceTrends(build: PublishedTrendsBuild, index: number, size = TREND_CACHE_SLICE_SIZE): PublishedTrendsSlice {
-  const total = build.trends.length;
-  return {
-    builtAt: build.builtAt,
-    sliceCount: Math.max(1, Math.ceil(total / size)),
-    total,
-    items: build.trends.slice(index * size, (index + 1) * size),
-  };
+/** id 가 들어갈 조각 번호(FNV-1a). 같은 id 는 언제나 같은 조각이다. */
+export function sliceIndexFor(id: string, count = TREND_CACHE_SLICE_COUNT): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i += 1) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % count;
 }
 
-/** 조각을 이어 붙인다. 빌드가 섞였거나 개수가 맞지 않으면 null — 호출부가 직접 빌드한다. */
-export function mergeSlices(slices: PublishedTrendsSlice[]): CompactTrend[] | null {
-  const first = slices[0];
-  if (!first) return null;
-  if (slices.length !== first.sliceCount) return null;
-  if (slices.some((slice) => slice.builtAt !== first.builtAt)) return null;
-  const items = slices.flatMap((slice) => slice.items);
-  return items.length === first.total ? items : null;
+export function sliceTrends(trends: CompactTrend[], index: number, count = TREND_CACHE_SLICE_COUNT): PublishedTrendsSlice {
+  return { items: trends.filter((trend) => sliceIndexFor(trend.id, count) === index) };
+}
+
+/**
+ * 조각을 합쳐 점수 순으로 정렬하고 순위 번호를 다시 매긴다. 조각들이 서로 다른 빌드에서 와도 된다 —
+ * 항목별 값은 각자 유효하고, 순위 번호만 합친 결과 기준으로 새로 붙는다(순위 대상이 아니면 0).
+ */
+export function mergeSlices(slices: PublishedTrendsSlice[]): CompactTrend[] {
+  const byId = new Map<string, CompactTrend>();
+  for (const slice of slices) {
+    for (const item of slice.items) if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  let rank = 0;
+  return [...byId.values()]
+    .sort(compareByScore)
+    .map((trend) => ({ ...trend, rank: trend.ranked ? (rank += 1) : 0 }));
 }
 
 /**

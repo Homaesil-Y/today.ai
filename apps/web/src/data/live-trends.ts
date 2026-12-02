@@ -17,11 +17,11 @@ import {
   cachePayloadUsage,
   expandTrend,
   mergeSlices,
-  type PublishedTrendsBuild,
   type PublishedTrendsSlice,
   scoreWindowStart,
   sliceTrends,
   toCompactTrend,
+  TREND_CACHE_SLICE_COUNT,
 } from "./trend-cache";
 import { compareByScore } from "./trend-query";
 
@@ -275,42 +275,41 @@ async function buildPublishedTrends(fetchImpl: typeof fetch): Promise<CompactTre
 
 /**
  * 같은 캐시 구간 안에서 목록을 한 번만 만든다(인스턴스 단위). 조각 여러 개가 동시에 미스 나도
- * Supabase 읽기는 한 번이고, 모든 조각이 같은 빌드(builtAt)에서 잘린다.
+ * 이 인스턴스의 Supabase 읽기는 한 번이다.
  */
-const buildsByBucket = new Map<number, Promise<PublishedTrendsBuild>>();
-function buildOnce(bucket: number): Promise<PublishedTrendsBuild> {
+const buildsByBucket = new Map<number, Promise<CompactTrend[]>>();
+function buildOnce(bucket: number): Promise<CompactTrend[]> {
   const existing = buildsByBucket.get(bucket);
   if (existing) return existing;
   buildsByBucket.clear(); // 지난 구간 결과는 버린다
   // 목록 갱신은 사이트 전송량의 대부분이라 따로 계량한다(출처 web:trends-list).
-  const pending = withEgressMeter("trends-list", buildPublishedTrends).then((trends) => ({ builtAt: new Date().toISOString(), trends }));
+  const pending = withEgressMeter("trends-list", buildPublishedTrends);
   pending.catch(() => buildsByBucket.delete(bucket));
   buildsByBucket.set(bucket, pending);
   return pending;
 }
 
-// 목록을 TREND_CACHE_SLICE_SIZE 건씩 나눠 캐시한다. 한 덩어리로 두면 공개 엔티티가 늘어 2MB 를
-// 넘는 순간 Next 가 저장을 거부하고, 모든 요청이 Supabase 를 다시 읽는다(trend-cache.ts 참고).
-// `bucket` 은 캐시 키를 주기적으로 회전시키는 인자다(lib/cache-bucket.ts 참고).
+// 목록을 TREND_CACHE_SLICE_COUNT 개 조각으로 나눠 캐시한다(id 해시 기준 — 배경은 trend-cache.ts).
+// 한 덩어리로 두면 공개 엔티티가 늘어 2MB 를 넘는 순간 Next 가 저장을 거부하고, 모든 요청이 Supabase 를
+// 다시 읽는다. `bucket` 은 캐시 키를 주기적으로 회전시키는 인자다(lib/cache-bucket.ts 참고).
+// 키 이름을 바꾼 이유: 예전 조각(순위 순으로 자른 것)과 섞여 읽히지 않게 한다.
 const loadPublishedTrendsSlice = unstable_cache(async (bucket: number, index: number): Promise<PublishedTrendsSlice> => {
   const slice = sliceTrends(await buildOnce(bucket), index);
   const usage = cachePayloadUsage(slice);
   if (usage.ratio >= CACHE_WARN_RATIO) {
-    console.error(`[published-trends] 조각 ${index} 이 ${usage.size}자 — Next 데이터 캐시 상한의 ${Math.round(usage.ratio * 100)}%. TREND_CACHE_SLICE_SIZE 를 줄여야 한다.`);
+    console.error(`[published-trends] 조각 ${index} 이 ${usage.size}자 — Next 데이터 캐시 상한의 ${Math.round(usage.ratio * 100)}%. TREND_CACHE_SLICE_COUNT 를 늘려야 한다.`);
   }
   return slice;
-}, ["published-trends-slice"], { revalidate: TRENDS_REVALIDATE_SECONDS * MAX_SITE_CACHE_MULTIPLIER, tags: ["trends"] });
+}, ["published-trends-hash-slice"], { revalidate: TRENDS_REVALIDATE_SECONDS * MAX_SITE_CACHE_MULTIPLIER, tags: ["trends"] });
 
 export const getPublishedTrends = cache(async (): Promise<TrendEntity[]> => {
   const bucket = cacheBucket(await brakedSeconds(TRENDS_REVALIDATE_SECONDS));
-  const first = await loadPublishedTrendsSlice(bucket, 0);
-  const rest = await Promise.all(
-    Array.from({ length: Math.max(0, first.sliceCount - 1) }, (_, i) => loadPublishedTrendsSlice(bucket, i + 1)),
+  const slices = await Promise.all(
+    Array.from({ length: TREND_CACHE_SLICE_COUNT }, (_, index) => loadPublishedTrendsSlice(bucket, index)),
   );
-  // 조각이 서로 다른 빌드에서 왔으면(인스턴스 두 곳이 동시에 미스) 이어 붙이지 않고 이 인스턴스의
-  // 빌드를 쓴다 — 순위·정렬이 섞이는 것보다 한 번 더 읽는 편이 낫다.
-  const merged = mergeSlices([first, ...rest]) ?? (await buildOnce(bucket)).trends;
-  return merged.map(expandTrend);
+  // 조각이 서로 다른 빌드에서 와도 그대로 합친다. 예전엔 빌드가 다르면 이 인스턴스가 전체를 다시 읽었고,
+  // 그 경로가 하루 수십 번의 불필요한 전체 읽기를 만들었다(trend-cache.ts 의 TREND_CACHE_SLICE_COUNT 설명).
+  return mergeSlices(slices).map(expandTrend);
 });
 
 export const getPublishedTrend = cache(async (slug: string) => {

@@ -18,7 +18,7 @@ function normalize(value: string) {
 
 // 순위 부여(live-trends)와 탐색 기본 정렬이 동일한 순서를 내도록 쓰는 공유 비교자.
 // 점수 → 신뢰도 → 이름 순의 완전 결정적 tiebreak라 순위 번호가 목록 순서와 항상 일치한다.
-export function compareByScore(a: TrendEntity, b: TrendEntity) {
+export function compareByScore<T extends Pick<TrendEntity, "trendScore" | "trustScore" | "name">>(a: T, b: T) {
   return b.trendScore - a.trendScore || b.trustScore - a.trustScore || a.name.localeCompare(b.name, "ko-KR");
 }
 
